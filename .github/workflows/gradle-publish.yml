@@ -21,7 +21,7 @@ jobs:
 
     - name: Build
       run: |
-        gradlew assembleRelease
+        gradle assembleRelease
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
