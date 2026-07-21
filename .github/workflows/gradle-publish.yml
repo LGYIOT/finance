@@ -21,7 +21,6 @@ jobs:
 
     - name: Build
       run: |
-        chmod +x gradlew
         ./gradlew assembleRelease
 
     - name: Upload APK
