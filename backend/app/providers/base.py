@@ -1,21 +1,16 @@
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 from typing import Protocol
-from ..schemas import Market, Quote
+from ..domain import Instrument, Market, NormalizedBoard, NormalizedQuote, FundNav
 
 class ProviderError(Exception):
-    """Safe, provider-neutral upstream failure."""
+    """Safe provider-neutral error; raw upstream bodies must not reach clients."""
+
+class ProviderRateLimited(ProviderError):
+    """The provider refused the request because its available quota was exhausted."""
 
 class MarketDataProvider(Protocol):
-    async def get_quote(self, market: Market, exchange: str, symbol: str) -> Quote: ...
-
-def as_decimal(value: object) -> Decimal | None:
-    if value is None or value == "":
-        return None
-    try:
-        return Decimal(str(value).replace(",", ""))
-    except (InvalidOperation, ValueError):
-        return None
-
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    name: str
+    async def get_quotes(self, instruments: list[Instrument]) -> list[NormalizedQuote]: ...
+    async def get_indices(self, market: Market) -> list[NormalizedQuote]: ...
+    async def get_boards(self, market: Market, board_type: str) -> list[NormalizedBoard]: ...
+    async def search_instruments(self, query: str, market: Market | None = None) -> list[Instrument]: ...
+    async def get_fund_nav(self, fund_codes: list[str]) -> list[FundNav]: ...

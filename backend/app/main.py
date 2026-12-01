@@ -1,54 +1,56 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request
+
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from redis.asyncio import Redis
-from .cache import QuoteCache
-from .config import get_settings
-from .providers.base import ProviderError
+from redis.exceptions import RedisError
+
+from .api.quotes import response, router as quotes_router
+from .config import Settings, get_settings
+from .providers.mock import MockProvider
 from .providers.twelvedata import TwelveDataProvider
-from .schemas import Market, Quote, Freshness
+from .services.quote_cache import QuoteCache
 
-settings = get_settings()
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    redis = Redis.from_url(settings.redis_url, decode_responses=True)
-    app.state.redis = redis
-    app.state.cache = QuoteCache(redis, settings.cache_ttl_seconds, settings.stale_after_seconds)
-    app.state.provider = (
-        TwelveDataProvider(settings.provider_api_key, settings.provider_base_url, settings.provider_timeout_seconds)
-        if settings.can_serve_provider_data else None
-    )
-    yield
-    await redis.aclose()
+def create_app(settings: Settings | None = None, *, redis_factory=None, provider_factory=None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        config = settings or get_settings()
+        config.validate_provider_mode()
+        app.state.settings = config
+        if provider_factory is not None:
+            provider = provider_factory(config)
+        elif config.provider_enabled:
+            provider = TwelveDataProvider(config.provider_api_key, config.provider_base_url,
+                config.provider_timeout_seconds, config.provider_batch_size)
+        else:
+            provider = MockProvider() if config.mock_provider_enabled else None
+        redis = (redis_factory or Redis.from_url)(config.redis_url, decode_responses=True)
+        app.state.redis = redis
+        app.state.quote_cache = QuoteCache(redis, config.quote_cache_ttl_seconds,
+            config.quote_fresh_seconds, config.quote_closed_ttl_seconds, config.quote_index_ttl_seconds)
+        app.state.provider = provider
+        try:
+            yield
+        finally:
+            await redis.aclose()
 
-app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="WeChat Stock Market API", version="0.2.0", lifespan=lifespan)
+    app.include_router(quotes_router, prefix="/api/v1")
 
-@app.get("/health")
-async def health():
-    return {"status": "ok", "version": "0.2.0"}
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        return response(status=422, code="VALIDATION_ERROR", message="Invalid request parameters.")
 
-@app.get("/api/v1/quotes/{market}/{exchange}/{symbol}", response_model=Quote)
-async def get_quote(market: Market, exchange: str, symbol: str, request: Request):
-    provider = request.app.state.provider
-    if provider is None:
-        raise HTTPException(status_code=503, detail={
-            "code": "DATA_PROVIDER_NOT_CONFIGURED",
-            "message": "A licensed market-data provider is not enabled for this environment.",
-        })
-    cache = request.app.state.cache
-    cache_key = f"quote:{provider.name}:{market.value}:{exchange.upper()}:{symbol.upper()}"
-    cached = await cache.get(cache_key)
-    if cached:
-        return cached
-    try:
-        quote = await provider.get_quote(market, exchange, symbol)
-    except ValueError:
-        raise HTTPException(status_code=422, detail={"code": "INVALID_INSTRUMENT", "message": "Unsupported market, exchange, or symbol."})
-    except ProviderError:
-        stale = await cache.get(cache_key)
-        if stale:
-            stale.freshness = Freshness.STALE
-            return stale
-        raise HTTPException(status_code=502, detail={"code": "PROVIDER_UNAVAILABLE", "message": "Market data is temporarily unavailable."})
-    await cache.set(quote)
-    return quote
+    @app.exception_handler(RedisError)
+    async def cache_error(request, exc):
+        return response(status=503, code="CACHE_UNAVAILABLE", message="Quote cache temporarily unavailable.")
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok", "version": "0.2.0"}
+
+    return app
+
+
+app = create_app()
